@@ -7,9 +7,13 @@ on:
 
 jobs:
   blood:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # Blood needs Clang 16+ on Linux.
+      - name: Clang version
+        run: clang --version
 
       # Blood is pre-1.0 with no backward compatibility, so the version is
       # pinned. Bump it deliberately, with `blood rewrite --to <version>`.

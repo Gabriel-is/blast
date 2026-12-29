@@ -10,6 +10,6 @@ permissions:
   contents: read
 jobs:
   security:
-    uses: Gabriel-is/factory-ci/.github/workflows/security.yml@v1
+    uses: Gabriel-is/factory-ci/.github/workflows/security.yml@v1.1
     with:
       runs-on: '"ubuntu-latest"'
