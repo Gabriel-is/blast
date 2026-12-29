@@ -1,0 +1,113 @@
+namespace blast
+
+// ---------------- numerical verification ----------------
+
+/// Reference forward in f64: y = sum((A @ B) * C).
+pub fn ref_forward_f64(a: [f32], b: [f32], c: [f32], m: u64, k: u64, n: u64) -> f64 {
+    loop (i: u64 = 0u64, total: f64 = 0.0f64) {
+        if i == m { break total }
+        let row: f64 = loop (j: u64 = 0u64, rt: f64 = 0.0f64) {
+            if j == n { break rt }
+            let dot: f64 = loop (p: u64 = 0u64, s: f64 = 0.0f64) {
+                if p == k { break s }
+                continue(p + 1u64, s + a[i * k + p].to_f64() * b[p * n + j].to_f64())
+            }
+            continue(j + 1u64, rt + dot * c[i * n + j].to_f64())
+        }
+        continue(i + 1u64, total + row)
+    }
+}
+
+priv fn build(mut t: Tape, a: Vec<f32>, b: Vec<f32>, c: Vec<f32>, m: u64, k: u64, n: u64) -> (u64, u64, u64, u64) {
+    let ia: u64 = t.leaf(a.clone())
+    let ib: u64 = t.leaf(b.clone())
+    let ic: u64 = t.leaf(c.clone())
+    let ip: u64 = t.matmul(ia, ib, m, k, n)
+    let iq: u64 = t.mul(ip, ic)
+    let iy: u64 = t.sum(iq)
+    (ia, ib, ic, iy)
+}
+
+test "autograd matches central differences in f64" {
+    let m: u64 = 3u64
+    let k: u64 = 4u64
+    let n: u64 = 2u64
+    // deterministic, non-trivial values
+    let a: Vec<f32> = Vec.filled(m * k, 0.0f32)
+    for i in 0u64..(m * k) { a.set(i, (i.to_f32() * 0.37f32) - 1.1f32) ?? () }
+    let b: Vec<f32> = Vec.filled(k * n, 0.0f32)
+    for i in 0u64..(k * n) { b.set(i, 0.9f32 - (i.to_f32() * 0.21f32)) ?? () }
+    let c: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    for i in 0u64..(m * n) { c.set(i, 0.5f32 + (i.to_f32() * 0.13f32)) ?? () }
+
+    let t: Tape = Tape.new()
+    let ids: (u64, u64, u64, u64) = build(mut t, a, b, c, m, k, n)
+    t.backward(ids.3)
+
+    // central differences on A, in f64
+    let h: f64 = 0.0009765625f64  // 2^-10, exact in binary
+    for idx in 0u64..(m * k) {
+        let up: Vec<f32> = a.clone()
+        up.set(idx, (a[idx].to_f64() + h).to_f32()) ?? ()
+        let dn: Vec<f32> = a.clone()
+        dn.set(idx, (a[idx].to_f64() - h).to_f32()) ?? ()
+        let fd: f64 = (ref_forward_f64(up.view_of(), b.view_of(), c.view_of(), m, k, n)
+                     - ref_forward_f64(dn.view_of(), b.view_of(), c.view_of(), m, k, n)) / (2.0f64 * h)
+        let got: f64 = t.nodes[ids.0].grad[idx].to_f64()
+        let err: f64 = std.f64.abs(got - fd) / std.f64.max(1.0f64, std.f64.abs(fd))
+        assert err < 0.0001f64
+    }
+
+    // and on B
+    for idx in 0u64..(k * n) {
+        let up: Vec<f32> = b.clone()
+        up.set(idx, (b[idx].to_f64() + h).to_f32()) ?? ()
+        let dn: Vec<f32> = b.clone()
+        dn.set(idx, (b[idx].to_f64() - h).to_f32()) ?? ()
+        let fd: f64 = (ref_forward_f64(a.view_of(), up.view_of(), c.view_of(), m, k, n)
+                     - ref_forward_f64(a.view_of(), dn.view_of(), c.view_of(), m, k, n)) / (2.0f64 * h)
+        let got: f64 = t.nodes[ids.1].grad[idx].to_f64()
+        let err: f64 = std.f64.abs(got - fd) / std.f64.max(1.0f64, std.f64.abs(fd))
+        assert err < 0.0001f64
+    }
+}
+
+/// Does the compiler reassociate float addition (fast-math)? If it did, this
+/// classic f32 error would shrink or vanish. 16,777,216 copies of 0.1 should
+/// total 1,677,721.6; added left to right in f32 the running total grows until
+/// each 0.1 rounds away. burst's `tensor.rs` records the same effect in Rust.
+pub fn naive_sum_of_tenths(n: u64) -> f32 {
+    loop (i: u64 = 0u64, acc: f32 = 0.0f32) {
+        if i == n { break acc }
+        continue(i + 1u64, acc + 0.1f32)
+    }
+}
+
+/// Pairwise summation keeps partial sums similar in size, so the error grows
+/// like log(n) instead of n.
+pub fn pairwise_sum_of_tenths(lo: u64, hi: u64) -> f32 {
+    if hi - lo <= 8u64 {
+        return loop (i: u64 = lo, acc: f32 = 0.0f32) {
+            if i == hi { break acc }
+            continue(i + 1u64, acc + 0.1f32)
+        }
+    }
+    let mid: u64 = lo + ((hi - lo) / 2u64)
+    pairwise_sum_of_tenths(lo, mid) + pairwise_sum_of_tenths(mid, hi)
+}
+
+test "float addition is not reassociated" {
+    let n: u64 = 16777216u64
+    let naive: f32 = naive_sum_of_tenths(n)
+    let paired: f32 = pairwise_sum_of_tenths(0u64, n)
+    // Strict IEEE left-to-right loses a lot; pairwise does not. If the compiler
+    // were reassociating, these two would agree.
+    assert naive != paired
+    // 1,935,089 is exactly what Rust (rustc -O) and C (clang -O0 -ffp-contract=off)
+    // both give. Blood agrees bit for bit: strict IEEE, no reassociation, no
+    // fused-multiply-add contraction. That is what makes blast and burst
+    // comparable at all.
+    assert naive == 1935089.0f32
+    assert paired > 1600000.0f32
+    assert paired < 1700000.0f32
+}

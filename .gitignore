@@ -8,3 +8,10 @@
 !.env.example
 *.local
 .mcp.json
+
+# Rust build output (bench harness)
+/bench/target/
+Cargo.lock
+
+# Blood workspace cache / build output
+.blood/

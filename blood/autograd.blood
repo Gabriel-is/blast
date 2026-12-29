@@ -1,0 +1,127 @@
+namespace blast
+
+// ---------------- reverse-mode autograd ----------------
+// No Rc in Blood, so the graph is an arena: a tape of nodes, handles are indices.
+
+@derive(Copy, Eq, Show) pub enum Op {
+    Leaf
+    Add
+    Mul
+    MatMul { m: u64, k: u64, n: u64 }
+    Sum
+}
+
+pub struct Node {
+    value: Vec<f32>
+    grad: Vec<f32>
+    op: Op
+    a: u64
+    b: u64
+}
+
+pub struct Tape { nodes: Vec<Node> }
+
+pub fn Tape.new() -> Tape { Tape { nodes: Vec.new() } }
+
+priv fn Tape.push(mut t: Tape, move value: Vec<f32>, op: Op, a: u64, b: u64) -> u64 {
+    let n: u64 = value.len()
+    let id: u64 = t.nodes.len()
+    t.nodes.push(Node { value: move value, grad: Vec.filled(n, 0.0f32), op: op, a: a, b: b })
+    id
+}
+
+pub fn Tape.leaf(mut t: Tape, move value: Vec<f32>) -> u64 {
+    t.push(move value, .Leaf, 0u64, 0u64)
+}
+
+pub fn Tape.add(mut t: Tape, a: u64, b: u64) -> u64 {
+    let n: u64 = t.nodes[a].value.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0u64..n {
+        out.set(i, t.nodes[a].value[i] + t.nodes[b].value[i]) ?? ()
+    }
+    t.push(move out, .Add, a, b)
+}
+
+pub fn Tape.mul(mut t: Tape, a: u64, b: u64) -> u64 {
+    let n: u64 = t.nodes[a].value.len()
+    let out: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0u64..n {
+        out.set(i, t.nodes[a].value[i] * t.nodes[b].value[i]) ?? ()
+    }
+    t.push(move out, .Mul, a, b)
+}
+
+pub fn Tape.matmul(mut t: Tape, a: u64, b: u64, m: u64, k: u64, n: u64) -> u64 {
+    let va: Vec<f32> = t.nodes[a].value.clone()
+    let vb: Vec<f32> = t.nodes[b].value.clone()
+    let out: Vec<f32> = matmul(va.view_of(), Layout.of([m, k]), vb.view_of(), Layout.of([k, n]))
+    t.push(move out, .MatMul { m: m, k: k, n: n }, a, b)
+}
+
+pub fn Tape.sum(mut t: Tape, a: u64) -> u64 {
+    let s: f32 = loop (i: u64 = 0u64, acc: f32 = 0.0f32) {
+        if i == t.nodes[a].value.len() { break acc }
+        continue(i + 1u64, acc + t.nodes[a].value[i])
+    }
+    t.push([s].to_vec(), .Sum, a, 0u64)
+}
+
+/// Seed the root's gradient with 1 and walk the tape backwards.
+pub fn Tape.backward(mut t: Tape, root: u64) {
+    for i in 0u64..t.nodes[root].grad.len() {
+        t.nodes[root].grad.set(i, 1.0f32) ?? ()
+    }
+    loop (step: u64 = t.nodes.len()) {
+        if step == 0u64 { break }
+        let i: u64 = step - 1u64
+        let op: Op = t.nodes[i].op
+        let a: u64 = t.nodes[i].a
+        let b: u64 = t.nodes[i].b
+        let g: Vec<f32> = t.nodes[i].grad.clone()
+        match op {
+            .Leaf => ()
+            .Add => {
+                for j in 0u64..g.len() {
+                    let ga: f32 = t.nodes[a].grad[j] + g[j]
+                    t.nodes[a].grad.set(j, ga) ?? ()
+                    let gb: f32 = t.nodes[b].grad[j] + g[j]
+                    t.nodes[b].grad.set(j, gb) ?? ()
+                }
+            }
+            .Mul => {
+                let va: Vec<f32> = t.nodes[a].value.clone()
+                let vb: Vec<f32> = t.nodes[b].value.clone()
+                for j in 0u64..g.len() {
+                    let ga: f32 = t.nodes[a].grad[j] + g[j] * vb[j]
+                    t.nodes[a].grad.set(j, ga) ?? ()
+                    let gb: f32 = t.nodes[b].grad[j] + g[j] * va[j]
+                    t.nodes[b].grad.set(j, gb) ?? ()
+                }
+            }
+            .MatMul { m, k, n } => {
+                let va: Vec<f32> = t.nodes[a].value.clone()
+                let vb: Vec<f32> = t.nodes[b].value.clone()
+                // dA = dC @ B^T ; dB = A^T @ dC
+                let dga: Vec<f32> = matmul(g.view_of(), Layout.of([m, n]), vb.view_of(), Layout.of([k, n]).t())
+                let dgb: Vec<f32> = matmul(va.view_of(), Layout.of([m, k]).t(), g.view_of(), Layout.of([m, n]))
+                for j in 0u64..dga.len() {
+                    let ga: f32 = t.nodes[a].grad[j] + dga[j]
+                    t.nodes[a].grad.set(j, ga) ?? ()
+                }
+                for j in 0u64..dgb.len() {
+                    let gb: f32 = t.nodes[b].grad[j] + dgb[j]
+                    t.nodes[b].grad.set(j, gb) ?? ()
+                }
+            }
+            .Sum => {
+                for j in 0u64..t.nodes[a].grad.len() {
+                    let ga: f32 = t.nodes[a].grad[j] + g[0]
+                    t.nodes[a].grad.set(j, ga) ?? ()
+                }
+            }
+        }
+        continue(i)
+    }
+}
+

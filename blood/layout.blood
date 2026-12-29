@@ -1,0 +1,154 @@
+namespace blast
+
+/// Shape + strides + offset: the rule for reading a flat buffer.
+pub struct Layout {
+    shape: Vec<u64>
+    strides: Vec<u64>
+    offset: u64
+}
+
+pub fn contiguous_strides(shape: [u64]) -> Vec<u64> {
+    let n: u64 = shape.len()
+    let s: Vec<u64> = Vec.filled(n, 1u64)
+    loop (d: u64 = n, step: u64 = 1u64) {
+        if d == 0u64 { break }
+        let i: u64 = d - 1u64
+        s.set(i, step) ?? ()
+        continue(i, step * shape[i])
+    }
+    s
+}
+
+pub fn Layout.of(shape: [u64]) -> Layout {
+    Layout { shape: shape.to_vec(), strides: contiguous_strides(shape), offset: 0u64 }
+}
+
+pub fn Layout.rows(l: Layout) -> u64 { l.shape[0] }
+pub fn Layout.cols(l: Layout) -> u64 { l.shape[1] }
+pub fn Layout.at2(l: Layout, i: u64, j: u64) -> u64 {
+    l.offset + i * l.strides[0] + j * l.strides[1]
+}
+
+/// Transpose: swap two dimensions' strides. No number moves.
+pub fn Layout.t(l: Layout) -> Layout {
+    Layout {
+        shape: [l.shape[1], l.shape[0]].to_vec()
+        strides: [l.strides[1], l.strides[0]].to_vec()
+        offset: l.offset
+    }
+}
+
+/// Broadcast a row [1, n] over r rows: stride 0 on dim 0.
+pub fn Layout.broadcast_rows(l: Layout, r: u64) -> Layout {
+    Layout {
+        shape: [r, l.shape[1]].to_vec()
+        strides: [0u64, l.strides[1]].to_vec()
+        offset: l.offset
+    }
+}
+
+/// Read a strided 2-D region out into a fresh contiguous buffer.
+pub fn gather2(data: [f32], l: Layout) -> Vec<f32> {
+    let r: u64 = l.rows()
+    let c: u64 = l.cols()
+    let out: Vec<f32> = Vec.filled(r * c, 0.0f32)
+    for i in 0u64..r {
+        for j in 0u64..c {
+            out.set(i * c + j, data[l.at2(i, j)]) ?? ()
+        }
+    }
+    out
+}
+
+test "transpose is a zero-copy view" {
+    let data: Vec<f32> = Vec.filled(6u64, 0.0f32)
+    for k in 0u64..6u64 { data.set(k, k.to_f32()) ?? () }
+    let a: Layout = Layout.of([2u64, 3u64])
+    let t: Layout = a.t()
+    assert t.shape[0] == 3u64
+    assert t.shape[1] == 2u64
+    // same buffer slot, read two ways
+    assert data[a.at2(1u64, 2u64)] == data[t.at2(2u64, 1u64)]
+    assert data[a.at2(1u64, 2u64)] == 5.0f32
+}
+
+test "broadcast is a stride of zero" {
+    let row: Vec<f32> = [10.0f32, 20.0f32, 30.0f32].to_vec()
+    let l: Layout = Layout.of([1u64, 3u64])
+    let b: Layout = l.broadcast_rows(4u64)
+    assert b.strides[0] == 0u64
+    // every row reads the same three numbers
+    for i in 0u64..4u64 {
+        assert row[b.at2(i, 0u64)] == 10.0f32
+        assert row[b.at2(i, 2u64)] == 30.0f32
+    }
+}
+
+
+// ---------------- matmul ----------------
+
+/// C = A @ B, reading A and B through their layouts (so a transposed view
+/// needs no copy), writing a fresh contiguous [m, n].
+pub fn matmul(da: [f32], la: Layout, db: [f32], lb: Layout) -> Vec<f32> {
+    let m: u64 = la.rows()
+    let k: u64 = la.cols()
+    let n: u64 = lb.cols()
+    let out: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    for i in 0u64..m {
+        for j in 0u64..n {
+            let acc: f32 = loop (p: u64 = 0u64, s: f32 = 0.0f32) {
+                if p == k { break s }
+                continue(p + 1u64, std.f32.fma(da[la.at2(i, p)], db[lb.at2(p, j)], s))
+            }
+            out.set(i * n + j, acc) ?? ()
+        }
+    }
+    out
+}
+
+test "matmul against a hand-computed result" {
+    // A = [[1,2,3],[4,5,6]]  B = [[7,8],[9,10],[11,12]]
+    let a: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32].to_vec()
+    let b: Vec<f32> = [7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32].to_vec()
+    let c: Vec<f32> = matmul(a.view_of(), Layout.of([2u64, 3u64]), b.view_of(), Layout.of([3u64, 2u64]))
+    assert c[0] == 58.0f32
+    assert c[1] == 64.0f32
+    assert c[2] == 139.0f32
+    assert c[3] == 154.0f32
+}
+
+test "matmul through a transposed view needs no copy" {
+    // B stored as [2, 3] but used as its [3, 2] transpose.
+    let a: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32].to_vec()
+    let bt: Vec<f32> = [7.0f32, 9.0f32, 11.0f32, 8.0f32, 10.0f32, 12.0f32].to_vec()
+    let lb: Layout = Layout.of([2u64, 3u64]).t()
+    let c: Vec<f32> = matmul(a.view_of(), Layout.of([2u64, 3u64]), bt.view_of(), lb)
+    assert c[0] == 58.0f32
+    assert c[3] == 154.0f32
+}
+
+
+/// The same matmul with no stride arithmetic: both inputs assumed contiguous,
+/// row-major. Kept so the comparison can separate the cost of strided indexing
+/// from the cost of the language.
+pub fn matmul_flat(a: [f32], b: [f32], m: u64, k: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(m * n, 0.0f32)
+    for i in 0u64..m {
+        for j in 0u64..n {
+            let acc: f32 = loop (p: u64 = 0u64, s: f32 = 0.0f32) {
+                if p == k { break s }
+                continue(p + 1u64, std.f32.fma(a[i * k + p], b[p * n + j], s))
+            }
+            out.set(i * n + j, acc) ?? ()
+        }
+    }
+    out
+}
+
+test "flat and strided matmul agree" {
+    let a: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32].to_vec()
+    let b: Vec<f32> = [7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32, 12.0f32].to_vec()
+    let s: Vec<f32> = matmul(a.view_of(), Layout.of([2u64, 3u64]), b.view_of(), Layout.of([3u64, 2u64]))
+    let f: Vec<f32> = matmul_flat(a.view_of(), b.view_of(), 2u64, 3u64, 2u64)
+    for i in 0u64..4u64 { assert s[i] == f[i] }
+}

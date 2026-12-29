@@ -1,0 +1,89 @@
+namespace blast
+
+/// Time blast's matmul at a few sizes and print GFLOP/s, so the same
+/// measurement can be made against `burst` (the Rust sibling) on one machine.
+///
+/// Run: blood run --release
+/// The Rust half is `bench/`: cargo run --release
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("blast (Blood) matmul, square, f32\n")?
+    std.sys.Stdio.write_out("  kernel              size          seconds    GFLOP/s\n")?
+    for s in [128u64, 256u64, 512u64] {
+        let a: Vec<f32> = fill(s * s, 0.37f32, -1.1f32)
+        let b: Vec<f32> = fill(s * s, -0.21f32, 0.9f32)
+        let reps: u64 = if s >= 512u64 { 5u64 } else { 20u64 }
+
+        let la: Layout = Layout.of([s, s])
+        let lb: Layout = Layout.of([s, s])
+        let w1: Vec<f32> = matmul(a.view_of(), la, b.view_of(), lb)
+        w1[0].black_box()
+        let t1: u64 = std.perf.now_ns()
+        for _r in 0u64..reps {
+            let c: Vec<f32> = matmul(a.view_of(), la, b.view_of(), lb)
+            c[0].black_box()
+        }
+        report("strided", s, std.perf.now_ns() - t1, reps)?
+
+        let w2: Vec<f32> = matmul_flat(a.view_of(), b.view_of(), s, s, s)
+        w2[0].black_box()
+        let t2: u64 = std.perf.now_ns()
+        for _r in 0u64..reps {
+            let c: Vec<f32> = matmul_flat(a.view_of(), b.view_of(), s, s, s)
+            c[0].black_box()
+        }
+        report("flat", s, std.perf.now_ns() - t2, reps)?
+    }
+    autograd_demo()?
+}
+
+
+/// Show the autograd working: y = sum((A @ B) * C), then dy/dA and dy/dB.
+priv fn autograd_demo() -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m: u64 = 2u64
+    let k: u64 = 3u64
+    let n: u64 = 2u64
+    let a: Vec<f32> = fill(m * k, 0.37f32, -1.1f32)
+    let b: Vec<f32> = fill(k * n, -0.21f32, 0.9f32)
+    let c: Vec<f32> = fill(m * n, 0.13f32, 0.5f32)
+
+    let t: Tape = Tape.new()
+    let ia: u64 = t.leaf(a.clone())
+    let ib: u64 = t.leaf(b.clone())
+    let ic: u64 = t.leaf(c.clone())
+    let iy: u64 = t.sum(t.mul(t.matmul(ia, ib, m, k, n), ic))
+    t.backward(iy)
+
+    std.sys.Stdio.write_out("\nautograd: y = sum((A @ B) * C)\n")?
+    std.sys.Stdio.write_out("  y      = ${t.nodes[iy].value[0]}\n")?
+    std.sys.Stdio.write_out("  dy/dA  =")?
+    for i in 0u64..(m * k) {
+        std.sys.Stdio.write_out(" ${t.nodes[ia].grad[i]}")?
+    }
+    std.sys.Stdio.write_out("\n  dy/dB  =")?
+    for i in 0u64..(k * n) {
+        std.sys.Stdio.write_out(" ${t.nodes[ib].grad[i]}")?
+    }
+    std.sys.Stdio.write_out("\n  (checked against f64 central differences in verify.blood)\n")?
+    std.sys.Stdio.write_out("\nfloat reduction, 16,777,216 x 0.1f32 (true value 1677721.6)\n")?
+    std.sys.Stdio.write_out("  left to right = ${naive_sum_of_tenths(16777216u64)}\n")?
+    std.sys.Stdio.write_out("  pairwise      = ${pairwise_sum_of_tenths(0u64, 16777216u64)}\n")?
+    let r: f64 = ref_forward_f64(a.view_of(), b.view_of(), c.view_of(), m, k, n)
+    std.sys.Stdio.write_out("  f64 reference y = ${r}\n")?
+    let bl: Layout = Layout.of([1u64, n]).broadcast_rows(m)
+    std.sys.Stdio.write_out("  broadcast stride0 = ${bl.strides[0]}\n")?
+}
+
+priv fn report(label: str, s: u64, ns: u64, reps: u64) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let secs: f64 = ns.to_f64() / 1.0e9f64 / reps.to_f64()
+    let gf: f64 = 2.0f64 * s.to_f64() * s.to_f64() * s.to_f64() / secs / 1.0e9f64
+    std.sys.Stdio.write_out("  ${label}             ${s}      ${secs}    ${gf}\n")?
+}
+
+/// Deterministic, non-trivial values: no RNG, so both sides use the same ones.
+priv fn fill(n: u64, step: f32, base: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0u64..n {
+        v.set(i, base + ((i % 17u64).to_f32() * step)) ?? ()
+    }
+    v
+}

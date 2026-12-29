@@ -1,0 +1,13 @@
+[package]
+name = "blast-bench"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Times burst's matmul the same way blast's Blood benchmark times its own, so the two can be compared on one machine."
+
+# burst is read, never modified. Point this at your own checkout if it lives elsewhere.
+[dependencies]
+burst = { path = "../../from-scratch/rust" }
+
+[profile.release]
+debug = false
